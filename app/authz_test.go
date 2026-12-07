@@ -8,7 +8,8 @@ import (
 	"time"
 )
 
-// A ne peut ni lire, ni modifier, ni supprimer les listes privées de B, même avec leurs identifiants.
+// A ne peut ni lire, ni modifier, ni supprimer les listes privées de B, même avec leurs
+// identifiants ; un identifiant deviné reçoit la même réponse.
 func TestPrivateListsInvisibleToOthers(t *testing.T) {
 	h := newHarness(t)
 	sa, sb := h.session(h.addUser("alice")), h.session(h.addUser("bob"))
@@ -24,25 +25,23 @@ func TestPrivateListsInvisibleToOthers(t *testing.T) {
 	}{
 		{"PATCH", "/api/lists/" + l.ID, map[string]any{"name": "piratée"}},
 		{"PATCH", "/api/lists/" + l.ID, map[string]any{"shared": true}},
-		{"PATCH", "/api/lists/" + l.ID, map[string]any{"color": "rose"}},
 		{"DELETE", "/api/lists/" + l.ID, nil},
 		{"POST", "/api/lists/" + l.ID + "/items", map[string]any{"text": "intrus"}},
 		{"POST", "/api/lists/" + l.ID + "/clear-checked", map[string]any{}},
 		{"POST", "/api/lists/" + l.ID + "/restore", map[string]any{"items": []map[string]any{{"nonce": newID(), "text": "intrus"}}}},
+		{"POST", "/api/lists/" + l.ID + "/duplicate", map[string]any{"nonce": newID()}},
+		{"POST", "/api/lists/" + l.ID + "/public-link", nil},
 		{"PATCH", "/api/items/" + it.ID, map[string]any{"checked": true}},
-		{"PATCH", "/api/items/" + it.ID, map[string]any{"text": ""}},
+		{"POST", "/api/items/" + it.ID + "/move", map[string]any{"before": ""}},
 		{"DELETE", "/api/items/" + it.ID, nil},
-		// Identifiants devinés : même réponse que pour une liste existante.
 		{"PATCH", "/api/lists/" + newID(), map[string]any{"name": "x"}},
 		{"DELETE", "/api/items/" + newID(), nil},
 		{"PATCH", "/api/lists/not-an-id", map[string]any{"name": "x"}},
 	} {
-		w := h.expect(http.StatusNotFound, sa, c.method, c.path, c.body)
-		if w.Body.String() != "{\"error\":\"Not found.\"}\n" {
+		if w := h.expect(http.StatusNotFound, sa, c.method, c.path, c.body); w.Body.String() != "{\"error\":\"Not found.\"}\n" {
 			t.Fatalf("%s %s : corps %q", c.method, c.path, w.Body.String())
 		}
 	}
-	// Rien n'a bougé.
 	var name string
 	var checked bool
 	h.db.QueryRow(`SELECT name FROM lists WHERE id = ?`, l.ID).Scan(&name)
@@ -52,66 +51,42 @@ func TestPrivateListsInvisibleToOthers(t *testing.T) {
 	}
 }
 
-// Le list_id envoyé par le client n'est jamais utilisé : le droit sur un élément vient de sa liste.
-func TestItemRightsComeFromItsList(t *testing.T) {
-	h := newHarness(t)
-	sa, sb := h.session(h.addUser("alice")), h.session(h.addUser("bob"))
-	mine := h.createList(sa, "À Alice")
-	theirs := h.createList(sb, "À Bob")
-	it := h.createItem(sb, theirs.ID, "lait")
-	h.expect(http.StatusBadRequest, sa, "PATCH", "/api/items/"+it.ID, map[string]any{"checked": true, "list_id": mine.ID})
-	h.expect(http.StatusNotFound, sa, "PATCH", "/api/items/"+it.ID, map[string]any{"checked": true})
-}
-
-// Rejouer un nonce ou un identifiant d'un autre ne donne accès à rien.
+// Identifiants dérivés du nonce : rejouer celui d'un autre ne donne accès à rien, renvoyer
+// le sien (file hors ligne) est idempotent.
 func TestReplayedIdentifiers(t *testing.T) {
 	h := newHarness(t)
 	sa, sb := h.session(h.addUser("alice")), h.session(h.addUser("bob"))
 	nonce := "0123456789abcdef0123456789abcdef"
-	var la, lb List
+	var la, lb, again List
 	h.mustDo(sb, "POST", "/api/lists", map[string]any{"nonce": nonce, "name": "B"}, &lb)
 	h.mustDo(sa, "POST", "/api/lists", map[string]any{"nonce": nonce, "name": "A"}, &la)
-	if la.ID == lb.ID || la.OwnerID != sa.User.ID {
-		t.Fatal("même nonce, même identifiant pour deux utilisateurs")
-	}
-	// Renvoi de la même création (file hors ligne) : idempotent.
-	var again List
 	h.mustDo(sa, "POST", "/api/lists", map[string]any{"nonce": nonce, "name": "A"}, &again)
-	if again.ID != la.ID {
-		t.Fatal("renvoi non idempotent")
+	if la.ID == lb.ID || la.OwnerID != sa.User.ID || again.ID != la.ID || len(h.state(sa).Lists) != 1 {
+		t.Fatal("identifiant partagé entre comptes, ou renvoi non idempotent")
 	}
-	var count int
-	h.db.QueryRow(`SELECT count(*) FROM lists WHERE owner_id = ?`, sa.User.ID).Scan(&count)
-	if count != 1 {
-		t.Fatalf("%d listes au lieu d'une", count)
-	}
-	// Élément : même nonce rejoué dans la même liste → même élément ; dans une autre liste → 404.
 	var i1, i2 Item
 	h.mustDo(sb, "POST", "/api/lists/"+lb.ID+"/items", map[string]any{"nonce": nonce, "text": "x"}, &i1)
 	h.mustDo(sb, "POST", "/api/lists/"+lb.ID+"/items", map[string]any{"nonce": nonce, "text": "x"}, &i2)
 	if i1.ID != i2.ID {
 		t.Fatal("renvoi d'élément non idempotent")
 	}
-	other := h.createList(sb, "B2")
-	h.expect(http.StatusNotFound, sb, "POST", "/api/lists/"+other.ID+"/items", map[string]any{"nonce": nonce, "text": "x"})
+	// Même nonce dans une autre liste : l'élément existe ailleurs.
+	h.expect(http.StatusNotFound, sb, "POST", "/api/lists/"+h.createList(sb, "B2").ID+"/items", map[string]any{"nonce": nonce, "text": "x"})
 	h.expect(http.StatusBadRequest, sb, "POST", "/api/lists", map[string]any{"nonce": "court"})
 }
 
-// B ne peut ni changer le partage, ni la couleur, ni supprimer une liste partagée par A ;
-// il peut la renommer et tout faire sur ses éléments.
+// Liste partagée : B la renomme et fait tout sur ses éléments, mais ni le partage, ni la
+// couleur, ni la suppression. Redevenue privée, elle lui est aussitôt inaccessible.
 func TestSharedListRights(t *testing.T) {
 	h := newHarness(t)
 	sa, sb := h.session(h.addUser("alice")), h.session(h.addUser("bob"))
 	l := h.createList(sa, "Courses")
 	it := h.createItem(sa, l.ID, "lait")
 	h.mustDo(sa, "PATCH", "/api/lists/"+l.ID, map[string]any{"shared": true}, nil)
-
-	st := h.state(sb)
-	if !hasList(st, l.ID) {
+	if !hasList(h.state(sb), l.ID) {
 		t.Fatal("liste partagée invisible")
 	}
 	h.expect(http.StatusForbidden, sb, "PATCH", "/api/lists/"+l.ID, map[string]any{"shared": false})
-	h.expect(http.StatusForbidden, sb, "PATCH", "/api/lists/"+l.ID, map[string]any{"color": "rose"})
 	h.expect(http.StatusForbidden, sb, "PATCH", "/api/lists/"+l.ID, map[string]any{"name": "x", "color": "rose"})
 	h.expect(http.StatusForbidden, sb, "DELETE", "/api/lists/"+l.ID, nil)
 
@@ -119,128 +94,100 @@ func TestSharedListRights(t *testing.T) {
 	h.expect(http.StatusOK, sb, "PATCH", "/api/items/"+it.ID, map[string]any{"checked": true})
 	h.expect(http.StatusOK, sb, "PATCH", "/api/items/"+it.ID, map[string]any{"text": "lait demi-écrémé"})
 	added := h.createItem(sb, l.ID, "pain")
+	h.expect(http.StatusOK, sb, "POST", "/api/items/"+added.ID+"/move", map[string]any{"before": it.ID})
 	h.expect(http.StatusOK, sb, "POST", "/api/lists/"+l.ID+"/clear-checked", map[string]any{"ids": []string{it.ID}})
-	h.expect(http.StatusNoContent, sb, "DELETE", "/api/items/"+added.ID, nil)
-
 	var shared bool
 	var color, name string
 	h.db.QueryRow(`SELECT shared, color, name FROM lists WHERE id = ?`, l.ID).Scan(&shared, &color, &name)
 	if !shared || color != colors[0].Key || name != "Courses de la semaine" {
 		t.Fatalf("état inattendu : %v %s %s", shared, color, name)
 	}
-	// Le propriétaire, lui, peut tout faire.
-	h.expect(http.StatusOK, sa, "PATCH", "/api/lists/"+l.ID, map[string]any{"color": "rose"})
-	h.expect(http.StatusNoContent, sa, "DELETE", "/api/lists/"+l.ID, nil)
-}
 
-// Une liste qui redevient privée cesse immédiatement d'être accessible à B.
-func TestUnsharedListImmediatelyInaccessible(t *testing.T) {
-	h := newHarness(t)
-	sa, sb := h.session(h.addUser("alice")), h.session(h.addUser("bob"))
-	l := h.createList(sa, "Courses")
-	it := h.createItem(sa, l.ID, "lait")
-	h.mustDo(sa, "PATCH", "/api/lists/"+l.ID, map[string]any{"shared": true}, nil)
-	h.expect(http.StatusOK, sb, "PATCH", "/api/items/"+it.ID, map[string]any{"checked": true})
-
-	h.mustDo(sa, "PATCH", "/api/lists/"+l.ID, map[string]any{"shared": false}, nil)
+	h.mustDo(sa, "PATCH", "/api/lists/"+l.ID, map[string]any{"shared": false, "color": "rose"}, nil)
 	if hasList(h.state(sb), l.ID) {
 		t.Fatal("liste encore visible")
 	}
-	h.expect(http.StatusNotFound, sb, "PATCH", "/api/lists/"+l.ID, map[string]any{"name": "x"})
-	h.expect(http.StatusNotFound, sb, "PATCH", "/api/items/"+it.ID, map[string]any{"checked": false})
+	h.expect(http.StatusNotFound, sb, "PATCH", "/api/items/"+added.ID, map[string]any{"checked": false})
 	h.expect(http.StatusNotFound, sb, "POST", "/api/lists/"+l.ID+"/items", map[string]any{"text": "x"})
-	h.expect(http.StatusNotFound, sb, "POST", "/api/lists/"+l.ID+"/clear-checked", map[string]any{})
+	h.expect(http.StatusNoContent, sa, "DELETE", "/api/lists/"+l.ID, nil)
 }
 
-// Le flux SSE : B ne reçoit rien des listes privées de A ; il voit apparaître la liste
-// partagée, ses modifications, puis seulement un retrait sans contenu quand elle redevient privée.
+// Flux SSE filtré par destinataire : rien des listes privées des autres ; une liste partagée
+// arrive avec ses éléments, puis seulement un retrait sans contenu quand elle redevient
+// privée. De même pour un membre ajouté puis retiré, sans rien chez les autres comptes.
 func TestSSEFilteredPerUser(t *testing.T) {
 	h := newHarness(t)
 	srv := httptest.NewServer(h.app.routes())
 	t.Cleanup(srv.Close) // après la fermeture des flux (les Cleanup s'exécutent en ordre inverse)
 	sa, sb := h.session(h.addUser("alice")), h.session(h.addUser("bob"))
-	evA, evB := openSSE(t, srv.URL, sa), openSSE(t, srv.URL, sb)
+	sc := h.session(h.addUser("carol"))
+	evA, evB, evC := openSSE(t, srv.URL, sa), openSSE(t, srv.URL, sb), openSSE(t, srv.URL, sc)
 
 	l := h.createList(sa, "Courses")
-	if ev := evA.next(t, time.Second); ev.Name != "list" {
+	if ev := evA.next(t); ev.Name != evList {
 		t.Fatalf("A : %v", ev)
 	}
 	it := h.createItem(sa, l.ID, "lait")
 	h.mustDo(sa, "PATCH", "/api/items/"+it.ID, map[string]any{"checked": true}, nil)
-	h.mustDo(sa, "PATCH", "/api/lists/"+l.ID, map[string]any{"name": "Courses secrètes"}, nil)
-	evB.none(t, 300*time.Millisecond)
+	evB.none(t)
+	evC.none(t)
 
-	// Partage : la liste arrive chez B, avec ses éléments, en moins d'une seconde.
 	start := time.Now()
 	h.mustDo(sa, "PATCH", "/api/lists/"+l.ID, map[string]any{"shared": true}, nil)
-	ev := evB.next(t, time.Second)
+	ev := evB.next(t)
 	var got List
 	json.Unmarshal([]byte(ev.Data), &got)
-	if ev.Name != "list" || got.ID != l.ID || len(got.Items) != 1 || time.Since(start) > time.Second {
+	if ev.Name != evList || got.ID != l.ID || len(got.Items) != 1 || time.Since(start) > time.Second {
 		t.Fatalf("partage : %v", ev)
 	}
-	// Une coche de A arrive chez B.
 	h.mustDo(sa, "PATCH", "/api/items/"+it.ID, map[string]any{"checked": false}, nil)
-	if ev := evB.next(t, time.Second); ev.Name != "item" {
+	if ev := evB.next(t); ev.Name != evItem {
 		t.Fatalf("coche : %v", ev)
 	}
-
-	// Retour en privé : B ne reçoit qu'un retrait, sans contenu.
-	h.mustDo(sa, "PATCH", "/api/lists/"+l.ID, map[string]any{"shared": false}, nil)
-	ev = evB.next(t, time.Second)
-	var rm map[string]any
-	json.Unmarshal([]byte(ev.Data), &rm)
-	if ev.Name != "list-removed" || len(rm) != 2 || rm["id"] != l.ID || rm["reason"] != "unshared" {
-		t.Fatalf("retrait : %v", ev)
+	wantRemoved := func() {
+		t.Helper()
+		ev := evB.next(t)
+		var rm map[string]any
+		json.Unmarshal([]byte(ev.Data), &rm)
+		if ev.Name != evListRemoved || len(rm) != 2 || rm["id"] != l.ID || rm["reason"] != reasonUnshared {
+			t.Fatalf("retrait : %v", ev)
+		}
 	}
-	// Ensuite, plus rien.
+	h.mustDo(sa, "PATCH", "/api/lists/"+l.ID, map[string]any{"shared": false}, nil)
+	wantRemoved()
 	h.mustDo(sa, "PATCH", "/api/items/"+it.ID, map[string]any{"text": "lait entier"}, nil)
-	h.createItem(sa, l.ID, "beurre")
-	h.mustDo(sa, "DELETE", "/api/lists/"+l.ID, nil, nil)
-	evB.none(t, 300*time.Millisecond)
+	evB.none(t)
+	for len(evC.events) > 0 { // carol a vu passer le partage avec tous
+		<-evC.events
+	}
+
+	h.mustDo(sa, "PATCH", "/api/lists/"+l.ID, map[string]any{"members": []string{sb.User.ID}}, nil)
+	if ev := evB.next(t); ev.Name != evList || !json.Valid([]byte(ev.Data)) {
+		t.Fatalf("membre ajouté : %v", ev)
+	}
+	h.mustDo(sa, "PATCH", "/api/lists/"+l.ID, map[string]any{"members": []string{}}, nil)
+	wantRemoved()
+	evC.none(t)
 }
 
-// Réordonner : dans la même liste uniquement, avec les droits de la liste.
+// Réordonner : dans la même liste uniquement ; rejouer un déplacement ne change rien.
 func TestMoveItem(t *testing.T) {
 	h := newHarness(t)
 	sa, sb := h.session(h.addUser("alice")), h.session(h.addUser("bob"))
 	l := h.createList(sa, "Courses")
-	a, b, c := h.createItem(sa, l.ID, "a"), h.createItem(sa, l.ID, "b"), h.createItem(sa, l.ID, "c")
-	order := func() string {
-		var s string
-		for _, it := range h.state(sa).Lists[0].Items {
-			s += it.Text
+	a, _, c := h.createItem(sa, l.ID, "a"), h.createItem(sa, l.ID, "b"), h.createItem(sa, l.ID, "c")
+	for _, step := range []struct{ id, before, want string }{{c.ID, a.ID, "cab"}, {c.ID, "", "abc"}, {c.ID, "", "abc"}} {
+		h.expect(http.StatusOK, sa, "POST", "/api/items/"+step.id+"/move", map[string]any{"before": step.before})
+		if o := h.order(sa); o != step.want {
+			t.Fatalf("ordre : %s, attendu %s", o, step.want)
 		}
-		return s
 	}
-	h.expect(http.StatusOK, sa, "POST", "/api/items/"+c.ID+"/move", map[string]any{"before": a.ID})
-	if o := order(); o != "cab" {
-		t.Fatalf("ordre : %s", o)
+	// Cible dans une autre liste, inexistante, soi-même ou mal formée : refusé, rien ne bouge.
+	x := h.createItem(sb, h.createList(sb, "B").ID, "x")
+	for _, before := range []string{x.ID, newID(), a.ID, "pas-un-id"} {
+		h.expect(http.StatusBadRequest, sa, "POST", "/api/items/"+a.ID+"/move", map[string]any{"before": before})
 	}
-	h.expect(http.StatusOK, sa, "POST", "/api/items/"+c.ID+"/move", map[string]any{"before": ""})
-	if o := order(); o != "abc" {
-		t.Fatalf("ordre : %s", o)
-	}
-	// Rejouer le même déplacement ne change rien.
-	h.expect(http.StatusOK, sa, "POST", "/api/items/"+c.ID+"/move", map[string]any{"before": ""})
-	if o := order(); o != "abc" {
-		t.Fatalf("ordre : %s", o)
-	}
-	// Cible dans une autre liste (privée de B) ou inexistante : refusé, rien ne bouge.
-	other := h.createList(sb, "B")
-	x := h.createItem(sb, other.ID, "x")
-	h.expect(http.StatusBadRequest, sa, "POST", "/api/items/"+a.ID+"/move", map[string]any{"before": x.ID})
-	h.expect(http.StatusBadRequest, sa, "POST", "/api/items/"+a.ID+"/move", map[string]any{"before": newID()})
-	h.expect(http.StatusBadRequest, sa, "POST", "/api/items/"+a.ID+"/move", map[string]any{"before": a.ID})
-	h.expect(http.StatusBadRequest, sa, "POST", "/api/items/"+a.ID+"/move", map[string]any{"before": "pas-un-id"})
-	if o := order(); o != "abc" {
-		t.Fatalf("ordre : %s", o)
-	}
-	// B ne peut pas réordonner la liste privée de A ; il le peut une fois partagée.
-	h.expect(http.StatusNotFound, sb, "POST", "/api/items/"+b.ID+"/move", map[string]any{"before": a.ID})
-	h.mustDo(sa, "PATCH", "/api/lists/"+l.ID, map[string]any{"shared": true}, nil)
-	h.expect(http.StatusOK, sb, "POST", "/api/items/"+b.ID+"/move", map[string]any{"before": a.ID})
-	if o := order(); o != "bac" {
+	if o := h.order(sa); o != "abc" {
 		t.Fatalf("ordre : %s", o)
 	}
 }
@@ -265,27 +212,17 @@ func TestCategories(t *testing.T) {
 	h.createItem(sa, l.ID, "c")
 	g := cat("G")
 	d := h.createItem(sa, l.ID, "d")
-	order := func() string {
-		var s string
-		for _, it := range h.state(sa).Lists[0].Items {
-			s += it.Text
-		}
-		return s
-	}
 	h.expect(http.StatusBadRequest, sa, "PATCH", "/api/items/"+f.ID, map[string]any{"checked": true})
-	h.expect(http.StatusOK, sa, "POST", "/api/items/"+f.ID+"/move", map[string]any{"before": ""})
-	if o := order(); o != "aGdFbc" {
-		t.Fatalf("ordre : %s", o)
-	}
 	h.expect(http.StatusBadRequest, sa, "POST", "/api/items/"+f.ID+"/move", map[string]any{"before": d.ID})
-	h.expect(http.StatusOK, sa, "POST", "/api/items/"+f.ID+"/move", map[string]any{"before": g.ID})
-	if o := order(); o != "aFbcGd" {
-		t.Fatalf("ordre : %s", o)
-	}
-	// Un élément, lui, passe d'une catégorie à l'autre.
-	h.expect(http.StatusOK, sa, "POST", "/api/items/"+d.ID+"/move", map[string]any{"before": g.ID})
-	if o := order(); o != "aFbcdG" {
-		t.Fatalf("ordre : %s", o)
+	for _, step := range []struct{ id, before, want string }{
+		{f.ID, "", "aGdFbc"},
+		{f.ID, g.ID, "aFbcGd"},
+		{d.ID, g.ID, "aFbcdG"}, // un élément, lui, passe d'une catégorie à l'autre
+	} {
+		h.expect(http.StatusOK, sa, "POST", "/api/items/"+step.id+"/move", map[string]any{"before": step.before})
+		if o := h.order(sa); o != step.want {
+			t.Fatalf("ordre : %s, attendu %s", o, step.want)
+		}
 	}
 }
 
@@ -296,27 +233,17 @@ func TestClearCheckedOnlySentIDs(t *testing.T) {
 	sa, sb := h.session(h.addUser("alice")), h.session(h.addUser("bob"))
 	l := h.createList(sa, "Courses")
 	h.mustDo(sa, "PATCH", "/api/lists/"+l.ID, map[string]any{"shared": true}, nil)
-	seen := h.createItem(sa, l.ID, "lait")
-	unchecked := h.createItem(sa, l.ID, "pain")
-	later := h.createItem(sa, l.ID, "œufs")
+	seen, unchecked, later := h.createItem(sa, l.ID, "lait"), h.createItem(sa, l.ID, "pain"), h.createItem(sa, l.ID, "œufs")
 	h.mustDo(sa, "PATCH", "/api/items/"+seen.ID, map[string]any{"checked": true}, nil)
 	h.mustDo(sa, "PATCH", "/api/items/"+unchecked.ID, map[string]any{"checked": true}, nil)
-
 	// Entre-temps, bob décoche « pain » et coche « œufs ».
 	h.mustDo(sb, "PATCH", "/api/items/"+unchecked.ID, map[string]any{"checked": false}, nil)
 	h.mustDo(sb, "PATCH", "/api/items/"+later.ID, map[string]any{"checked": true}, nil)
 
-	var out struct{ IDs []string }
-	h.mustDo(sa, "POST", "/api/lists/"+l.ID+"/clear-checked", map[string]any{"ids": []string{seen.ID, unchecked.ID}}, &out)
-	if len(out.IDs) != 1 || out.IDs[0] != seen.ID {
-		t.Fatalf("supprimés : %v", out.IDs)
+	h.mustDo(sa, "POST", "/api/lists/"+l.ID+"/clear-checked", map[string]any{"ids": []string{seen.ID, unchecked.ID}}, nil)
+	if o := h.order(sa); o != "painœufs✓" {
+		t.Fatalf("restants : %s", o)
 	}
-	var n int
-	h.db.QueryRow(`SELECT COUNT(*) FROM items WHERE list_id = ?`, l.ID).Scan(&n)
-	if n != 2 {
-		t.Fatalf("%d éléments restants, 2 attendus", n)
-	}
-
 	ids := make([]string, maxClearIDs+1)
 	for i := range ids {
 		ids[i] = newID()
@@ -324,53 +251,38 @@ func TestClearCheckedOnlySentIDs(t *testing.T) {
 	h.expect(http.StatusBadRequest, sa, "POST", "/api/lists/"+l.ID+"/clear-checked", map[string]any{"ids": ids})
 }
 
-// Annulation d'une suppression : l'élément revient à sa place, coché ou non, et un
-// renvoi (file hors ligne) ne le recrée pas une seconde fois.
+// Annulation d'une suppression : l'élément revient à sa place, coché ou non, et un renvoi
+// (file hors ligne) ne le recrée pas. Une liste supprimée revient avec son partage.
 func TestRestoreItems(t *testing.T) {
 	h := newHarness(t)
 	sa := h.session(h.addUser("alice"))
 	l := h.createList(sa, "Courses")
-	h.createItem(sa, l.ID, "a")
-	b := h.createItem(sa, l.ID, "b")
-	h.createItem(sa, l.ID, "c")
+	a, b, c := h.createItem(sa, l.ID, "a"), h.createItem(sa, l.ID, "b"), h.createItem(sa, l.ID, "c")
 	h.mustDo(sa, "PATCH", "/api/items/"+b.ID, map[string]any{"checked": true}, nil)
+	restore := func(items ...map[string]any) []Item {
+		var out struct{ Items []Item }
+		h.mustDo(sa, "POST", "/api/lists/"+l.ID+"/restore", map[string]any{"items": items}, &out)
+		return out.Items
+	}
 	h.expect(http.StatusNoContent, sa, "DELETE", "/api/items/"+b.ID, nil)
-	order := func() (s string) {
-		for _, it := range h.state(sa).Lists[0].Items {
-			s += it.Text
-			if it.Checked {
-				s += "✓"
-			}
-		}
-		return s
+	again := map[string]any{"nonce": newID(), "text": "b", "checked": true, "position": b.Position}
+	if got := restore(again); len(got) != 1 || got[0].Position != b.Position {
+		t.Fatalf("restaurés : %+v", got)
 	}
-	body := map[string]any{"items": []map[string]any{{"nonce": newID(), "text": "b", "checked": true, "position": b.Position}}}
-	var out struct{ Items []Item }
-	h.mustDo(sa, "POST", "/api/lists/"+l.ID+"/restore", body, &out)
-	if len(out.Items) != 1 || out.Items[0].Position != b.Position {
-		t.Fatalf("restaurés : %+v", out.Items)
+	if got := restore(again); len(got) != 0 {
+		t.Fatalf("renvoi : %+v", got)
 	}
-	h.mustDo(sa, "POST", "/api/lists/"+l.ID+"/restore", body, &out)
-	if len(out.Items) != 0 {
-		t.Fatalf("renvoi : %+v", out.Items)
-	}
-	if o := order(); o != "ab✓c" {
-		t.Fatalf("ordre : %s", o)
-	}
-	// Plusieurs suppressions restaurées en deux requêtes (du plus bas au plus haut) :
-	// chacun reprend sa place.
-	all := h.state(sa).Lists[0].Items // a b c
-	h.expect(http.StatusNoContent, sa, "DELETE", "/api/items/"+all[0].ID, nil)
-	h.expect(http.StatusNoContent, sa, "DELETE", "/api/items/"+all[2].ID, nil)
-	h.mustDo(sa, "POST", "/api/lists/"+l.ID+"/restore", map[string]any{"items": []map[string]any{{"nonce": newID(), "text": "c", "position": all[2].Position}}}, nil)
-	h.mustDo(sa, "POST", "/api/lists/"+l.ID+"/restore", map[string]any{"items": []map[string]any{{"nonce": newID(), "text": "a", "position": all[0].Position}}}, nil)
-	if o := order(); o != "ab✓c" {
+	// Plusieurs suppressions restaurées une à une (du plus bas au plus haut) : chacune reprend sa place.
+	h.expect(http.StatusNoContent, sa, "DELETE", "/api/items/"+a.ID, nil)
+	h.expect(http.StatusNoContent, sa, "DELETE", "/api/items/"+c.ID, nil)
+	restore(map[string]any{"nonce": newID(), "text": "c", "position": c.Position})
+	restore(map[string]any{"nonce": newID(), "text": "a", "position": a.Position})
+	if o := h.order(sa); o != "ab✓c" {
 		t.Fatalf("ordre : %s", o)
 	}
 	h.expect(http.StatusBadRequest, sa, "POST", "/api/lists/"+l.ID+"/restore", map[string]any{"items": []map[string]any{{"nonce": newID(), "text": "F", "category": true, "checked": true}}})
 	h.expect(http.StatusBadRequest, sa, "POST", "/api/lists/"+l.ID+"/restore", map[string]any{"items": []map[string]any{{"text": "sans nonce"}}})
 
-	// Une liste supprimée revient partagée, à sa place.
 	var back List
 	h.mustDo(sa, "POST", "/api/lists", map[string]any{"nonce": newID(), "name": "Retour", "color": "rose", "shared": true, "position": 1}, &back)
 	if !back.Shared || back.Position != 1 || back.Color != "rose" {

@@ -17,6 +17,7 @@ import (
 
 const testOrigin = "https://listes.test"
 const testPassword = "correct-horse-battery-staple"
+const newPassword = "another-long-passphrase-42"
 
 type harness struct {
 	t   *testing.T
@@ -34,22 +35,44 @@ type testSession struct {
 	User        testUser
 }
 
-func newHarness(t *testing.T) *harness {
+func newHarness(t *testing.T, tweak ...func(*config)) *harness {
 	t.Helper()
-	dir := t.TempDir()
-	return newHarnessAt(t, dir)
+	return newHarnessAt(t, t.TempDir(), tweak...)
 }
 
-func newHarnessAt(t *testing.T, dir string) *harness {
+func newHarnessAt(t *testing.T, dir string, tweak ...func(*config)) *harness {
 	t.Helper()
 	db, err := openDB(filepath.Join(dir, "listes.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { db.Close() })
-	app := newApp(config{Addr: ":0", Origin: testOrigin, TrustedProxies: []string{"127.0.0.1"}}, db)
+	cfg := config{Addr: ":0", Origin: testOrigin, TrustedProxies: []string{"127.0.0.1"}}
+	for _, f := range tweak {
+		f(&cfg)
+	}
+	app := newApp(cfg, db)
 	app.loginMin = 0
 	return &harness{t: t, app: app, db: db, dir: dir}
+}
+
+// useLang passe l'instance dans une langue le temps d'un test.
+func useLang(t *testing.T, l string) {
+	t.Helper()
+	old := lang
+	if err := setLang(l); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { lang = old })
+}
+
+// freezeTime fige l'horloge de l'appli ; renvoie une fonction pour l'avancer.
+func freezeTime(t *testing.T) func(time.Duration) {
+	t.Helper()
+	cur := time.Now()
+	now = func() time.Time { return cur }
+	t.Cleanup(func() { now = time.Now })
+	return func(d time.Duration) { cur = cur.Add(d) }
 }
 
 // addUser crée un compte avec un mot de passe connu.
@@ -75,6 +98,18 @@ func (h *harness) session(u testUser) *testSession {
 	}
 	return &testSession{Token: token, CSRF: s.CSRF, User: u}
 }
+
+func isAdmin(t *testing.T, db *sql.DB, name string) bool {
+	t.Helper()
+	var a bool
+	if err := db.QueryRow(`SELECT is_admin FROM users WHERE name = ?`, name).Scan(&a); err != nil {
+		t.Fatal(err)
+	}
+	return a
+}
+
+// ---------------------------------------------------------------------------
+// Requêtes
 
 // req construit une requête « navigateur légitime » : cookie, Origin, Sec-Fetch-Site, jeton CSRF.
 func (h *harness) req(s *testSession, method, path string, body any) *http.Request {
@@ -136,6 +171,87 @@ func (h *harness) expect(code int, s *testSession, method, path string, body any
 	return w
 }
 
+// formReq : formulaire envoyé par un navigateur depuis origin, avec ces cookies.
+func formReq(path, origin string, v url.Values, cookies ...*http.Cookie) *http.Request {
+	req := httptest.NewRequest("POST", path, strings.NewReader(v.Encode()))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.Header.Set("Origin", origin)
+	req.RemoteAddr = "203.0.113.7:4444"
+	for _, c := range cookies {
+		req.AddCookie(c)
+	}
+	return req
+}
+
+// form : formulaire d'une page de l'appli (session, jeton CSRF).
+func (h *harness) form(s *testSession, path string, v url.Values) *httptest.ResponseRecorder {
+	v.Set("csrf", s.CSRF)
+	req := formReq(path, testOrigin, v, &http.Cookie{Name: sessionCookie, Value: s.Token})
+	req.Header.Set("Sec-Fetch-Site", "same-origin")
+	return h.serve(req)
+}
+
+func cookie(w *httptest.ResponseRecorder, name string) *http.Cookie {
+	for _, c := range w.Result().Cookies() {
+		if c.Name == name && c.Value != "" {
+			return c
+		}
+	}
+	return nil
+}
+
+func sessionFrom(w *httptest.ResponseRecorder) string {
+	if c := cookie(w, sessionCookie); c != nil {
+		return c.Value
+	}
+	return ""
+}
+
+// csrfCookie : le cookie CSRF posé par la page d'un formulaire public (/login, /invite/…).
+func (h *harness) csrfCookie(path string) *http.Cookie {
+	h.t.Helper()
+	c := cookie(h.serve(httptest.NewRequest("GET", path, nil)), h.app.cookieName(loginCSRFCookie))
+	if c == nil {
+		h.t.Fatalf("%s : pas de cookie CSRF", path)
+	}
+	return c
+}
+
+type loginResult struct {
+	Code   int
+	Body   string
+	Cookie *http.Cookie
+}
+
+// loginForm : connexion par le formulaire, depuis ip (derrière le reverse proxy).
+func (h *harness) loginForm(ip, name, password string) loginResult {
+	h.t.Helper()
+	c := h.csrfCookie("/login")
+	req := formReq("/login", testOrigin, url.Values{"csrf": {c.Value}, "name": {name}, "password": {password}}, c)
+	req.RemoteAddr = "127.0.0.1:5555"
+	req.Header.Set("X-Forwarded-For", ip)
+	w := h.serve(req)
+	return loginResult{Code: w.Code, Body: w.Body.String(), Cookie: cookie(w, sessionCookie)}
+}
+
+// useLink : ouvre la page d'un lien d'invitation ou de mot de passe puis envoie le formulaire.
+func (h *harness) useLink(token, name, password string) *httptest.ResponseRecorder {
+	h.t.Helper()
+	w := h.serve(httptest.NewRequest("GET", "/invite/"+token, nil))
+	if w.Code != http.StatusOK {
+		return w
+	}
+	if w.Header().Get("Referrer-Policy") != "same-origin" {
+		h.t.Fatal("page du lien sans Referrer-Policy: same-origin")
+	}
+	c := cookie(w, loginCSRFCookie)
+	v := url.Values{"csrf": {c.Value}, "name": {name}, "password": {password}, "confirm": {password}}
+	return h.serve(formReq("/invite/"+token, testOrigin, v, c))
+}
+
+// ---------------------------------------------------------------------------
+// Listes
+
 func (h *harness) createList(s *testSession, name string) *List {
 	h.t.Helper()
 	var l List
@@ -157,6 +273,18 @@ func (h *harness) state(s *testSession) stateResponse {
 	return st
 }
 
+// order : les éléments de la première liste de s, dans l'ordre, ✓ après un coché.
+func (h *harness) order(s *testSession) (o string) {
+	h.t.Helper()
+	for _, it := range h.state(s).Lists[0].Items {
+		o += it.Text
+		if it.Checked {
+			o += "✓"
+		}
+	}
+	return o
+}
+
 func hasList(st stateResponse, id string) bool {
 	for _, l := range st.Lists {
 		if l.ID == id {
@@ -164,55 +292,6 @@ func hasList(st stateResponse, id string) bool {
 		}
 	}
 	return false
-}
-
-// ---------------------------------------------------------------------------
-// Connexion par le formulaire
-
-type loginResult struct {
-	Code   int
-	Body   string
-	Cookie *http.Cookie
-}
-
-func (h *harness) loginForm(ip, name, password string) loginResult {
-	h.t.Helper()
-	get := httptest.NewRequest("GET", "/login", nil)
-	w := h.serve(get)
-	var csrfCookie *http.Cookie
-	for _, c := range w.Result().Cookies() {
-		if c.Name == loginCSRFCookie {
-			csrfCookie = c
-		}
-	}
-	if csrfCookie == nil {
-		h.t.Fatal("pas de cookie CSRF de connexion")
-	}
-	form := url.Values{"csrf": {csrfCookie.Value}, "name": {name}, "password": {password}}
-	req := httptest.NewRequest("POST", "/login", strings.NewReader(form.Encode()))
-	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	req.Header.Set("Origin", testOrigin)
-	req.Header.Set("Sec-Fetch-Site", "same-origin")
-	req.AddCookie(csrfCookie)
-	req.RemoteAddr = "127.0.0.1:5555"
-	req.Header.Set("X-Forwarded-For", ip)
-	w = h.serve(req)
-	res := loginResult{Code: w.Code, Body: w.Body.String()}
-	for _, c := range w.Result().Cookies() {
-		if c.Name == sessionCookie {
-			res.Cookie = c
-		}
-	}
-	return res
-}
-
-// freezeTime fige l'horloge de l'appli ; renvoie une fonction pour l'avancer.
-func freezeTime(t *testing.T) func(time.Duration) {
-	t.Helper()
-	cur := time.Now()
-	now = func() time.Time { return cur }
-	t.Cleanup(func() { now = time.Now })
-	return func(d time.Duration) { cur = cur.Add(d) }
 }
 
 // ---------------------------------------------------------------------------
@@ -226,7 +305,6 @@ type sseEvent struct {
 type sseClient struct {
 	events chan sseEvent
 	closed chan struct{}
-	resp   *http.Response
 }
 
 func openSSE(t *testing.T, srvURL string, s *testSession) *sseClient {
@@ -252,7 +330,7 @@ func openStream(t *testing.T, req *http.Request) *sseClient {
 	if resp.StatusCode != 200 {
 		t.Fatalf("SSE : %d", resp.StatusCode)
 	}
-	c := &sseClient{events: make(chan sseEvent, 100), closed: make(chan struct{}), resp: resp}
+	c := &sseClient{events: make(chan sseEvent, 100), closed: make(chan struct{})}
 	t.Cleanup(func() { resp.Body.Close() })
 	go func() {
 		defer close(c.closed)
@@ -276,24 +354,34 @@ func openStream(t *testing.T, req *http.Request) *sseClient {
 	return c
 }
 
-// next attend un événement (ou échoue au bout de d).
-func (c *sseClient) next(t *testing.T, d time.Duration) sseEvent {
+// next attend un événement (ou échoue au bout de 2 s).
+func (c *sseClient) next(t *testing.T) sseEvent {
 	t.Helper()
 	select {
 	case ev := <-c.events:
 		return ev
-	case <-time.After(d):
+	case <-time.After(2 * time.Second):
 		t.Fatal("aucun événement SSE reçu")
 	}
 	return sseEvent{}
 }
 
-// none vérifie qu'aucun événement n'arrive pendant d.
-func (c *sseClient) none(t *testing.T, d time.Duration) {
+// none vérifie qu'aucun événement n'arrive pendant 200 ms.
+func (c *sseClient) none(t *testing.T) {
 	t.Helper()
 	select {
 	case ev := <-c.events:
 		t.Fatalf("événement inattendu : %s %s", ev.Name, ev.Data)
-	case <-time.After(d):
+	case <-time.After(200 * time.Millisecond):
+	}
+}
+
+// waitClosed : le serveur doit couper le flux dans les 2 s.
+func (c *sseClient) waitClosed(t *testing.T, why string) {
+	t.Helper()
+	select {
+	case <-c.closed:
+	case <-time.After(2 * time.Second):
+		t.Fatal("flux toujours ouvert : " + why)
 	}
 }

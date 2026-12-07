@@ -1,7 +1,7 @@
 # Sécurité
 
 Ce document explique les choix de sécurité de l'appli et leurs raisons. Le fonctionnement détaillé
-est dans le [README](README.fr.md) (« Points de conception ») et dans le code.
+est dans le [guide](docs/GUIDE.fr.md#points-de-conception) (« Points de conception ») et dans le code.
 [English version](SECURITY.md).
 
 ## Signaler une faille
@@ -175,7 +175,7 @@ couvrent les navigateurs anciens et les erreurs de configuration.
 - En-têtes posés par l'appli : COOP, CORP, `Permissions-Policy` qui refuse tout sauf le partage
   natif (`web-share=(self)`, pour envoyer le lien public),
   `X-Frame-Options: DENY`, `Cache-Control: no-store` sur les pages connectées. HSTS, `nosniff` et
-  `Referrer-Policy` sont à ajouter au reverse proxy (README).
+  `Referrer-Policy` sont à ajouter au reverse proxy ([guide](docs/GUIDE.fr.md#reverse-proxy)).
 - **Hors ligne** : le service worker passe toujours d'abord par le réseau, et n'utilise son cache
   que si le réseau ne répond pas. La copie locale des listes est propre à chaque compte et
   effacée à la déconnexion. Elle reste lisible sur l'appareil tant qu'on est connecté : protéger

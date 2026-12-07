@@ -1,7 +1,7 @@
 # Security
 
 This document explains the app's security choices and the reasons behind them. How things work in
-detail is in the [README](README.md) ("Design notes") and in the code.
+detail is in the [guide](docs/GUIDE.md#design-notes) ("Design notes") and in the code.
 [Version française](SECURITY.fr.md).
 
 ## Reporting a vulnerability
@@ -165,7 +165,7 @@ old browsers and configuration mistakes.
 - Headers set by the app: COOP, CORP, a `Permissions-Policy` that denies everything except the
   native share sheet (`web-share=(self)`, to send the public link),
   `X-Frame-Options: DENY`, `Cache-Control: no-store` on signed-in pages. HSTS, `nosniff` and
-  `Referrer-Policy` must be added by the reverse proxy (README).
+  `Referrer-Policy` must be added by the reverse proxy ([guide](docs/GUIDE.md#reverse-proxy)).
 - **Offline**: the service worker always goes to the network first, and only uses its cache when
   the network does not answer. The local copy of the lists is per account and cleared on sign-out.
   It stays readable on the device while signed in: protecting the device itself (lock screen) is

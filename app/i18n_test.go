@@ -11,16 +11,6 @@ import (
 	"testing"
 )
 
-// useLang passe l'instance dans une langue le temps d'un test.
-func useLang(t *testing.T, l string) {
-	t.Helper()
-	old := lang
-	if err := setLang(l); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { lang = old })
-}
-
 // Chaque langue a les mêmes clés, et chaque clé utilisée (Go, gabarits, app.js) existe.
 func TestMessagesComplete(t *testing.T) {
 	en := messages["en"]
@@ -81,26 +71,19 @@ func TestMessagesComplete(t *testing.T) {
 	}
 }
 
-func TestSetLang(t *testing.T) {
-	useLang(t, "en")
-	for _, ok := range []string{"", "en", "fr", " FR "} {
-		if err := setLang(ok); err != nil {
-			t.Errorf("%q : %v", ok, err)
-		}
-	}
-	for _, bad := range []string{"de", "english", "fr_FR"} {
-		if setLang(bad) == nil {
-			t.Errorf("%q accepté", bad)
-		}
-	}
-	if setLang("") != nil || lang != "en" {
-		t.Fatal("anglais par défaut attendu")
-	}
-}
-
-// La langue de l'instance s'applique aux pages, aux messages d'app.js, au manifeste et
+// LISTES_LANG : en ou fr, anglais par défaut. La langue de l'instance s'applique aux pages,
+// aux messages d'app.js, au manifeste et
 // aux erreurs de l'API.
 func TestLanguageEverywhere(t *testing.T) {
+	useLang(t, "en")
+	for _, bad := range []string{"de", "english", "fr_FR"} {
+		if setLang(bad) == nil {
+			t.Errorf("langue %q acceptée", bad)
+		}
+	}
+	if setLang(" FR ") != nil || lang != "fr" || setLang("") != nil || lang != "en" {
+		t.Fatal("langue : casse et espaces ignorés, anglais par défaut")
+	}
 	for _, c := range []struct{ lang, title, add, msg, manifest, notFound string }{
 		{"en", "<title>Listes</title>", `placeholder="Add…"`, `"uncheckAll":"Uncheck all"`, `"name": "Listes"`, "Not found."},
 		{"fr", "<title>Listes</title>", `placeholder="Ajouter…"`, `"uncheckAll":"Tout décocher"`, `"description": "Listes à cocher partagées"`, "Introuvable."},

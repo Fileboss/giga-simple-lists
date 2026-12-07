@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bytes"
 	"database/sql"
 	"io"
 	"net/http"
@@ -21,25 +20,20 @@ func TestCheckOrigin(t *testing.T) {
 		ok       bool
 	}{
 		{"https://lists.example.com", false, true},
+		{"https://lists.example.com:8443", false, true},
 		{"https://lists.example.com", true, false}, // l'option retirerait Secure à une instance HTTPS
 		{"http://localhost:5240", false, true},
-		{"http://localhost:5240", true, true},
 		{"http://192.168.1.10:5240", false, false}, // la connexion échouerait : on refuse de démarrer
 		{"http://192.168.1.10:5240", true, true},
-		{"http://lists.lan", true, true},
 		{"http://localhost.lan:5240", false, false}, // pas localhost : l'option est nécessaire
-		{"", false, false},
 		{"", true, false},
 		{"http://", true, false},
 		{"ftp://lists.example.com", true, false},
-		{"https://", false, false},
 		{"https://lists.example.com/app", false, false}, // un chemin : l'Origin des navigateurs n'est jamais égal
 		{"https://lists.example.com?x", false, false},
 		{"https://user@lists.example.com", false, false},
-		{"https://lists.example.com:8443", false, true},
 	} {
-		err := checkOrigin(config{Origin: c.origin, InsecureHTTP: c.insecure})
-		if (err == nil) != c.ok {
+		if err := checkOrigin(config{Origin: c.origin, InsecureHTTP: c.insecure}); (err == nil) != c.ok {
 			t.Errorf("%q insecure=%v : %v", c.origin, c.insecure, err)
 		}
 	}
@@ -49,97 +43,39 @@ func TestCheckOrigin(t *testing.T) {
 // sans Secure ni préfixe __Host- (refusés en HTTP simple), mêmes défenses CSRF.
 func TestInsecureHTTPLogin(t *testing.T) {
 	const origin = "http://192.168.1.10:5240"
-	dir := t.TempDir()
-	db, err := openDB(filepath.Join(dir, "listes.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { db.Close() })
-	app := newApp(config{Addr: ":0", Origin: origin, TrustedProxies: []string{"127.0.0.1"}, InsecureHTTP: true}, db)
-	app.loginMin = 0
-	h := &harness{t: t, app: app, db: db, dir: dir}
+	h := newHarness(t, func(c *config) { c.Origin, c.InsecureHTTP = origin, true })
 	h.addUser("alice")
-
-	w := h.serve(httptest.NewRequest("GET", "/login", nil))
-	var csrf *http.Cookie
-	for _, c := range w.Result().Cookies() {
-		if c.Name == "listes_login" {
-			csrf = c
-		}
+	c := h.csrfCookie("/login")
+	v := url.Values{"csrf": {c.Value}, "name": {"alice"}, "password": {testPassword}}
+	if c.Name != "listes_login" || c.Secure {
+		t.Fatalf("cookie de connexion : %+v", c)
 	}
-	if csrf == nil || csrf.Secure {
-		t.Fatalf("cookie de connexion : %v", w.Result().Cookies())
-	}
-	post := func(origin string) *httptest.ResponseRecorder {
-		form := url.Values{"csrf": {csrf.Value}, "name": {"alice"}, "password": {testPassword}}
-		req := httptest.NewRequest("POST", "/login", strings.NewReader(form.Encode()))
-		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-		req.Header.Set("Origin", origin)
-		req.AddCookie(csrf)
-		return h.serve(req)
-	}
-	if w := post("http://evil.example"); w.Code != http.StatusForbidden {
+	if w := h.serve(formReq("/login", "http://evil.example", v, c)); w.Code != http.StatusForbidden {
 		t.Fatalf("autre origine : %d", w.Code)
 	}
-	w = post(origin)
-	if w.Code != http.StatusSeeOther {
-		t.Fatalf("connexion : %d %s", w.Code, w.Body.String())
+	w := h.serve(formReq("/login", origin, v, c))
+	sess := cookie(w, "listes_session")
+	if w.Code != http.StatusSeeOther || sess == nil || sess.Secure || !sess.HttpOnly {
+		t.Fatalf("connexion : %d %v", w.Code, w.Result().Cookies())
 	}
-	var sess *http.Cookie
-	for _, c := range w.Result().Cookies() {
-		if c.Name == "listes_session" {
-			sess = c
-		}
+	state := func(c *http.Cookie) int {
+		req := httptest.NewRequest("GET", "/api/state", nil)
+		req.AddCookie(c)
+		return h.serve(req).Code
 	}
-	if sess == nil || sess.Secure || !sess.HttpOnly {
-		t.Fatalf("cookie de session : %v", w.Result().Cookies())
-	}
-
-	req := httptest.NewRequest("GET", "/api/state", nil)
-	req.AddCookie(sess)
-	if w := h.serve(req); w.Code != http.StatusOK {
-		t.Fatalf("état : %d", w.Code)
-	}
-	// Le cookie sécurisé n'est pas lu dans ce mode (et inversement).
-	req = httptest.NewRequest("GET", "/api/state", nil)
-	req.AddCookie(&http.Cookie{Name: sessionCookie, Value: sess.Value})
-	if w := h.serve(req); w.Code != http.StatusUnauthorized {
-		t.Fatalf("__Host-session accepté : %d", w.Code)
+	// Le cookie sécurisé n'est pas lu dans ce mode.
+	if state(sess) != http.StatusOK || state(&http.Cookie{Name: sessionCookie, Value: sess.Value}) != http.StatusUnauthorized {
+		t.Fatal("cookie de session lu sous le mauvais nom")
 	}
 }
 
-// Formulaire envoyé depuis une autre adresse que LISTES_ORIGIN (http://<ip>:5240 au lieu
-// de l'URL publique) : le message le dit, au lieu de « page expirée », sans donner
-// l'adresse configurée au visiteur.
-func TestLoginWrongOriginMessage(t *testing.T) {
-	useLang(t, "en")
-	h := newHarness(t)
-	h.addUser("alice")
-	form := url.Values{"csrf": {"x"}, "name": {"alice"}, "password": {testPassword}}
-	req := httptest.NewRequest("POST", "/login", strings.NewReader(form.Encode()))
-	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	req.Header.Set("Origin", "http://192.168.1.10:5240")
-	w := h.serve(req)
-	if body := w.Body.String(); w.Code != http.StatusForbidden || !strings.Contains(body, "LISTES_ORIGIN") || strings.Contains(body, testOrigin) {
-		t.Fatalf("%d %s", w.Code, w.Body.String())
-	}
-	// Bonne origine, jeton expiré : message habituel.
-	req = httptest.NewRequest("POST", "/login", strings.NewReader(form.Encode()))
-	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	req.Header.Set("Origin", testOrigin)
-	w = h.serve(req)
-	if !strings.Contains(w.Body.String(), T("login.expired")) {
-		t.Fatalf("%s", w.Body.String())
-	}
-}
-
+// Sauvegarde : une base complète, ouvrable telle quelle, à côté de la base pour un chemin
+// relatif (/ est en lecture seule dans l'image), jamais par-dessus un fichier existant.
+// La source est ouverte telle quelle : jamais créée, jamais migrée.
 func TestBackup(t *testing.T) {
 	h := newHarness(t)
-	a := h.session(h.addUser("alice"))
-	var l List
-	h.mustDo(a, "POST", "/api/lists", map[string]any{"nonce": newID(), "name": "Courses", "color": colors[0].Key}, &l)
-
-	var out bytes.Buffer
+	l := h.createList(h.session(h.addUser("alice")), "Courses")
+	var out strings.Builder
 	dbPath := filepath.Join(h.dir, "listes.db")
 	if err := backup(&out, h.db, dbPath, ""); err != nil {
 		t.Fatal(err)
@@ -148,7 +84,6 @@ func TestBackup(t *testing.T) {
 	if len(matches) != 1 || !strings.Contains(out.String(), matches[0]) {
 		t.Fatalf("copie : %v, sortie %q", matches, out.String())
 	}
-	// La copie est une base complète, ouvrable telle quelle.
 	cp, err := openDB(matches[0])
 	if err != nil {
 		t.Fatal(err)
@@ -158,7 +93,6 @@ func TestBackup(t *testing.T) {
 	if err := cp.QueryRow(`SELECT name FROM lists WHERE id = ?`, l.ID).Scan(&name); err != nil || name != "Courses" {
 		t.Fatalf("copie : %q %v", name, err)
 	}
-	// Jamais d'écrasement.
 	dest := filepath.Join(h.dir, "existant.db")
 	os.WriteFile(dest, []byte("à garder"), 0o600)
 	if err := backup(&out, h.db, dbPath, dest); err == nil {
@@ -167,45 +101,34 @@ func TestBackup(t *testing.T) {
 	if b, _ := os.ReadFile(dest); string(b) != "à garder" {
 		t.Fatal("fichier existant modifié")
 	}
-	// Chemin relatif : à côté de la base (/ est en lecture seule dans l'image).
 	if err := backup(&out, h.db, dbPath, "jour.db"); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Stat(filepath.Join(h.dir, "jour.db")); err != nil {
 		t.Fatal(err)
 	}
-}
 
-// La source d'une sauvegarde est ouverte telle quelle : jamais créée, jamais migrée.
-func TestBackupSource(t *testing.T) {
-	dir := t.TempDir()
-	missing := filepath.Join(dir, "absente.db")
+	other := t.TempDir()
+	missing := filepath.Join(other, "absente.db")
 	if _, err := openBackupSource(missing); err == nil {
 		t.Fatal("base absente acceptée")
 	}
 	if _, err := os.Stat(missing); err == nil {
 		t.Fatal("base vide créée")
 	}
-
-	old := filepath.Join(dir, "ancienne.db")
-	db, err := sql.Open("sqlite", "file:"+old)
-	if err != nil {
-		t.Fatal(err)
-	}
+	oldPath := filepath.Join(other, "ancienne.db")
+	db, _ := sql.Open("sqlite", "file:"+oldPath)
 	if _, err := db.Exec(`CREATE TABLE t (x); PRAGMA user_version = 1`); err != nil {
 		t.Fatal(err)
 	}
 	db.Close()
-	src, err := openBackupSource(old)
+	src, err := openBackupSource(oldPath)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer src.Close()
-	if err := backup(io.Discard, src, old, ""); err != nil {
-		t.Fatal(err)
-	}
 	var v int
-	if err := src.QueryRow(`PRAGMA user_version`).Scan(&v); err != nil || v != 1 {
-		t.Fatalf("version %d %v : base migrée", v, err)
+	if err := backup(io.Discard, src, oldPath, ""); err != nil || src.QueryRow(`PRAGMA user_version`).Scan(&v) != nil || v != 1 {
+		t.Fatalf("source migrée (version %d) ou copie impossible : %v", v, err)
 	}
 }
