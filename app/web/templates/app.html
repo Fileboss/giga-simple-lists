@@ -39,7 +39,7 @@
   <p id="owner-note" class="owner-note" hidden></p>
 
   <form id="add" class="add" autocomplete="off">
-    <input id="new-item" type="text" maxlength="{{.MaxItemText}}" placeholder="{{t "ui.addPlaceholder"}}" aria-label="{{t "ui.addLabel"}}" enterkeyhint="done" autocomplete="off" autocapitalize="sentences" autocorrect="on" spellcheck="true">
+    <textarea id="new-item" rows="1" data-max="{{.MaxItemText}}" placeholder="{{t "ui.addPlaceholder"}}" aria-label="{{t "ui.addLabel"}}" enterkeyhint="done" autocomplete="off" autocapitalize="sentences" autocorrect="on" spellcheck="true"></textarea>
     <button id="add-btn" type="submit" class="add-btn">{{t "ui.add"}}</button>
   </form>
 
@@ -52,6 +52,7 @@
         <button id="clear-checked" type="button">{{t "ui.clearChecked"}}</button>
       </div>
       <button id="duplicate" type="button">{{t "ui.duplicate"}}</button>
+      <button id="export" type="button">{{t "ui.export"}}</button>
     </div>
 
     <div id="owner-tools" class="owner-tools">

@@ -37,6 +37,8 @@ Everything the [README](../README.md) leaves out. [Version française](GUIDE.fr.
 - **Undo** a deletion (item, category, checked items or a whole list): an "Undo" banner appears at
   the bottom, and Ctrl+Z / ⌘Z works too. The last 5 deletions are kept.
 - **Duplicate a list** to reuse it as a template ("Packing list"): a private copy, all unchecked.
+- **Export a list** to the clipboard as text (Markdown checkboxes): paste it into the add field to get
+  the same items, categories and checks back, or anywhere else.
 - **Your data stays yours**: export your lists as JSON from the "Account" page, import them back
   (or into another instance).
 - **Integrations**, all optional: a personal API token to add items from Home Assistant or a phone

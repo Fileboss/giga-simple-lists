@@ -1,5 +1,21 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- **Export the list**: copies it to the clipboard as text. Pasting that text into the add field
+  recreates the same items, categories, order and checks.
+
+### Changed
+
+- Pasting Markdown checkboxes keeps their state: `- [x] Milk` adds a checked "Milk".
+
+### Fixed
+
+- Pasting several lines from a phone keyboard's clipboard (Gboard) adds one item per line, instead
+  of a single line in the add field.
+
 ## v2.3.3 (2026-11-16)
 
 ### Fixed

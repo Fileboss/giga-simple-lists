@@ -18,7 +18,7 @@
     tabs: $('tabs'), tabsPrev: $('tabs-prev'), tabsNext: $('tabs-next'), newList: $('new-list'), offline: $('offline'), toast: $('toast'),
     list: $('list'), title: $('title'), share: $('share'), ownerNote: $('owner-note'),
     add: $('add'), newItem: $('new-item'), addBtn: $('add-btn'), items: $('items'), checkedTools: $('checked-tools'), uncheck: $('uncheck-all'), clear: $('clear-checked'),
-    ownerTools: $('owner-tools'), del: $('delete'), duplicate: $('duplicate'), confirm: $('confirm-delete'),
+    ownerTools: $('owner-tools'), del: $('delete'), duplicate: $('duplicate'), exportBtn: $('export'), confirm: $('confirm-delete'),
     confirmText: $('confirm-text'), delYes: $('delete-yes'), delNo: $('delete-no'), empty: $('empty'),
     listHead: $('list-head'), switcher: $('switcher'), switcherName: $('switcher-name'),
     sheet: $('sheet'), sheetLists: $('sheet-lists'), sheetNew: $('sheet-new'), sheetRename: $('sheet-rename'),
@@ -29,6 +29,7 @@
   };
   // Téléphone : sélecteur en panneau à la place des onglets (même seuil que le CSS).
   const mobile = matchMedia('(max-width: 699px)');
+  const MAX_TEXT = Number(el.newItem.dataset.max);
   const DEFAULT_LIST_NAME = document.body.dataset.defaultListName;
   const COLORS = [...document.querySelectorAll('input[name="color"]')].map((i) => i.value);
   // Messages dans la langue de l'instance (LISTES_LANG, i18n.go) ; {nom} est remplacé par vars.nom.
@@ -666,6 +667,7 @@
     const anyChecked = l.items.some((it) => it.checked);
     el.checkedTools.hidden = !l.items.some((it) => !it.category);
     el.clear.hidden = !anyChecked;
+    el.exportBtn.hidden = !l.items.length;
     el.uncheck.textContent = t(anyChecked ? 'uncheckAll' : 'checkAll');
   }
 
@@ -721,7 +723,7 @@
     const text = document.createElement('textarea');
     text.className = 'text';
     text.rows = 1;
-    text.maxLength = el.newItem.maxLength;
+    text.maxLength = MAX_TEXT;
     text.autocomplete = 'off';
     text.enterKeyHint = 'done';
     const remove = document.createElement('button');
@@ -736,21 +738,61 @@
   // ---------------------------------------------------------------------------
   // Actions
 
-  async function addItem({ text, category }) {
+  async function addItem({ text, category, checked = false }) {
     const l = currentList();
     if (!l) return;
     const nonce = randomHex();
     const id = await creationID(nonce);
     const pos = l.items.reduce((m, it) => Math.max(m, it.position), 0) + 1;
-    l.items.push({ id, list_id: l.id, text, checked: false, category, position: pos, updated_at: Date.now() });
+    l.items.push({ id, list_id: l.id, text, checked, category, position: pos, updated_at: Date.now() });
     renderItems(l);
     send('POST', '/api/lists/' + l.id + '/items', { nonce, text, category }, [id]);
+    if (checked) send('PATCH', '/api/items/' + id, { checked }, [id]);
   }
 
-  // « # Fruits » (ou « ## Fruits », titre Markdown collé) crée la catégorie « Fruits ».
-  function parseEntry(line) {
-    const m = /^#+\s*(.*)$/.exec(line);
+  // « # Fruits » (ou « ## Fruits », titre Markdown collé) crée la catégorie « Fruits » ;
+  // « - [x] Lait » (case Markdown, puce facultative) crée l'élément « Lait », coché. Le texte
+  // après la case est pris tel quel : c'est ce qui rend l'export (exportText) fidèle.
+  const BULLET = '[-*+•◦▪‣–—·]\\s+';
+  const TASK = new RegExp('^(?:' + BULLET + ')?\\[([ xX]?)\\](?:\\s+(.*))?$', 's');
+  const PLAIN_BULLET = new RegExp('^' + BULLET);
+  function parseLine(line) {
+    const task = TASK.exec(line);
+    if (task) return { text: (task[2] || '').trim(), category: false, checked: /x/i.test(task[1]), task: true };
+    const m = /^#+\s*(.*)$/s.exec(line);
     return m ? { text: m[1].trim(), category: true } : { text: line, category: false };
+  }
+  // Longueur en caractères Unicode, comme cleanText côté serveur.
+  function parseEntry(line) {
+    const entry = parseLine(line.trim());
+    return { ...entry, text: [...entry.text].slice(0, MAX_TEXT).join('').trim() };
+  }
+  // Ligne collée : sans la puce du texte d'origine.
+  const parsePasted = (line) => {
+    const s = line.trim();
+    return parseEntry(TASK.test(s) ? s : s.replace(PLAIN_BULLET, ''));
+  };
+
+  // La liste en texte, à recoller dans le champ d'ajout : mêmes éléments, catégories, ordre
+  // et cases cochées. Ordre des positions, pas l'ordre affiché : un élément coché garde sa place.
+  const exportText = (l) => [...l.items].sort((a, b) => a.position - b.position)
+    .map((it) => (it.category ? '# ' : it.checked ? '- [x] ' : '- [ ] ') + it.text).join('\n');
+
+  async function copyText(text) {
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch { /* absent en HTTP simple, ou refusé : ancienne méthode */ }
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    ta.readOnly = true; // pas de clavier sur téléphone
+    ta.className = 'offscreen';
+    document.body.append(ta);
+    ta.select();
+    let ok = false;
+    try { ok = document.execCommand('copy'); } catch { /* refusé */ }
+    ta.remove();
+    return ok;
   }
 
   function findItem(id) {
@@ -1140,28 +1182,40 @@
     if (entry.text) addItem(entry);
   });
 
-  // Coller plusieurs lignes (une liste copiée d'ailleurs) ajoute un élément par ligne,
-  // sans les puces ni cases à cocher du texte d'origine ; une ligne « # … » ajoute une
-  // catégorie. Une seule ligne reste dans le champ.
-  const splitLines = (s) => s.split(/\r\n|\r|\n/)
-    .map((x) => x.trim().replace(/^(?:[-*•◦▪‣–—·]\s+|\[[ xX]?\]\s*)/, '').trim().slice(0, el.newItem.maxLength))
-    .filter((x) => x !== '');
-  el.newItem.addEventListener('paste', async (e) => {
+  // Coller plusieurs lignes (une liste copiée d'ailleurs) ajoute un élément par ligne ; une
+  // ligne « # … » ajoute une catégorie, « - [x] … » un élément coché. Une seule ligne reste
+  // dans le champ, sauf une ligne de liste exportée (« - [ ] … »), ajoutée telle quelle.
+  async function takeLines(raw) {
+    const entries = raw.split(/\r\n|\r|\n/).map(parsePasted).filter((x) => x.text);
+    const [first] = entries;
+    const stay = entries.length < 2 && !(first && first.task);
+    el.newItem.value = stay && first ? (first.category ? '# ' : '') + first.text : '';
+    syncAddBtn();
+    if (stay) return;
+    for (const entry of entries) await addItem(entry); // l'une après l'autre, pour garder l'ordre
+  }
+  el.newItem.addEventListener('paste', (e) => {
     const pasted = e.clipboardData && e.clipboardData.getData('text');
-    if (!pasted || !/[\r\n]/.test(pasted)) return;
+    if (!pasted || !/[\r\n]/.test(pasted) && !TASK.test(pasted.trim())) return;
     e.preventDefault();
     const f = el.newItem;
-    const lines = splitLines(f.value.slice(0, f.selectionStart) + pasted + f.value.slice(f.selectionEnd));
-    if (lines.length < 2) {
-      f.value = lines[0] || '';
-      syncAddBtn();
-      return;
-    }
-    f.value = '';
-    syncAddBtn();
-    for (const entry of lines.map(parseEntry)) {
-      if (entry.text) await addItem(entry); // l'une après l'autre, pour garder l'ordre
-    }
+    takeLines(f.value.slice(0, f.selectionStart) + pasted + f.value.slice(f.selectionEnd));
+  });
+  // Les claviers de téléphone (presse-papiers de Gboard) insèrent le texte sans événement
+  // paste : on voit seulement arriver les retours à la ligne. D'où un textarea d'une ligne,
+  // un input les remplacerait par des espaces.
+  el.newItem.addEventListener('input', () => {
+    const f = el.newItem;
+    if (/[\r\n]/.test(f.value)) { takeLines(f.value); return; }
+    // Longueur maximale, hors « # » ou « - [ ] » (maxlength couperait un collage de plusieurs lignes).
+    const over = [...parseLine(f.value.trim()).text].length - MAX_TEXT;
+    if (over > 0) f.value = [...f.value.trim()].slice(0, -over).join('');
+  });
+  // Entrée ajoute l'élément, sans retour à la ligne.
+  el.newItem.addEventListener('beforeinput', (e) => {
+    if (e.inputType !== 'insertLineBreak' && e.inputType !== 'insertParagraph') return;
+    e.preventDefault();
+    el.add.requestSubmit();
   });
 
   el.items.addEventListener('change', (e) => {
@@ -1444,6 +1498,12 @@
       const chunk = ids.slice(i, i + 200);
       send('POST', '/api/lists/' + l.id + '/clear-checked', { ids: chunk }, chunk);
     }
+  });
+
+  // Exporter : la liste en texte dans le presse-papiers.
+  el.exportBtn.addEventListener('click', async () => {
+    const l = currentList();
+    if (l) toast(t(await copyText(exportText(l)) ? 'exported' : 'exportFailed'));
   });
 
   // Dupliquer : copie privée, éléments décochés (un modèle réutilisé). Il faut le réseau :
