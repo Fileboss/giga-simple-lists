@@ -392,20 +392,27 @@ input[type="checkbox"]:checked {
 }
 input[type="checkbox"]:disabled { opacity: .5; cursor: default; }
 
-.add { position: relative; display: flex; align-items: center; margin: 16px 0 8px; }
-.add input {
+.add { position: relative; display: flex; align-items: center; margin: 16px 0 8px; border-bottom: 1px solid var(--line); }
+.add textarea {
   flex: 1;
   min-width: 0;
   width: 100%;
-  min-height: 48px;
+  min-height: 47px;
   margin: 0;
-  padding: 8px 2px;
+  padding: 11px 2px;
+  padding: calc((47px - 1lh) / 2) 2px;
   border: 0;
-  border-bottom: 1px solid var(--line);
   background: transparent;
+  /* Une seule ligne, comme un input (textarea : voir l'événement input d'app.js). */
+  resize: none;
+  overflow: hidden;
+  white-space: pre;
 }
-.add input:focus { outline: none; border-bottom-color: var(--accent); }
-.add.has-text input { padding-right: 104px; }
+.offscreen { position: fixed; top: 0; left: 0; width: 1px; height: 1px; padding: 0; border: 0; opacity: 0; }
+.add textarea:focus { outline: none; }
+.add:focus-within { border-bottom-color: var(--accent); }
+/* Marge et non padding : le texte d'un textarea défile sous son padding, donc sous le bouton. */
+.add.has-text textarea { margin-right: 104px; }
 /* Valider la saisie sans clavier physique : n'apparaît qu'avec du texte. */
 .add-btn {
   position: absolute;

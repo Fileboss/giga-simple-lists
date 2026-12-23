@@ -37,6 +37,8 @@ Tout ce que le [README](../README.fr.md) laisse de côté. [English version](GUI
 - Hors ligne : l'appli s'ouvre sans réseau sur les dernières listes vues, et les actions faites
   sans réseau sont renvoyées au retour de la connexion.
 - **Dupliquer une liste** pour s'en servir de modèle (« Valise ») : une copie privée, tout décoché.
+- **Exporter une liste** en texte dans le presse-papiers (cases Markdown) : colle-la dans le champ
+  d'ajout pour retrouver les mêmes éléments, catégories et coches, ou n'importe où ailleurs.
 - **Tes données restent à toi** : exporte tes listes en JSON depuis « Mon compte », réimporte-les
   (ou dans une autre instance).
 - **Intégrations**, toutes optionnelles : un jeton d'API personnel pour ajouter des éléments depuis
